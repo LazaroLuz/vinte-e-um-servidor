@@ -85,4 +85,8 @@ Estado:
   (21 a 21, 18 a 18...) **divide o pote** entre os empatados.
 - Se todo mundo estourar, ninguem leva e as apostas sao devolvidas.
 - Robos jogam sozinhos: compram ate 16, param com 17+.
+- Pessoa entrando em mesa completa com robos tira um robo e fica no lugar
+  dele, com as fichas iniciais proprias (nao herda fichas/cartas/pontos do
+  robo). Antes da rodada a troca e na hora; no meio da rodada ela assiste
+  sem ver cartas alheias e senta na proxima.
 - `nova_rodada` volta para as apostas.

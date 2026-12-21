@@ -37,8 +37,11 @@ class Jogador:
     fichas: int = FICHAS_INICIAIS
     aposta: int = 0
     mao: list = field(default_factory=list)
-    estado: str = "esperando"  # esperando|apostou|jogando|parou|estourou|ganhou|dividiu|perdeu
+    estado: str = "esperando"  # esperando|aguardando|apostou|jogando|parou|estourou|ganhou|dividiu|perdeu
     premio: int = 0  # fichas recebidas do pote no fim da rodada
+    aguardando: bool = False  # entrou durante a rodada: joga so na proxima
+    sai_na_proxima: bool = False  # robo com lugar reservado para quem aguarda
+    substitui_id: str = None  # robo cujo LUGAR esta pessoa ocupa (sem herdar nada)
 
 
 @dataclass
@@ -160,6 +163,9 @@ def serializar(sala, espectador_id=None):
             "cartas_ocultas": not pode_ver and len(j.mao) > 0,
             "pontos": pontos_jogador,
             "estado": estado,
+            "aguardando": j.aguardando,
+            "entra_na_proxima": j.aguardando,
+            "sai_na_proxima": j.sai_na_proxima,
         })
     return {
         "codigo": sala.codigo,
@@ -176,10 +182,35 @@ def serializar(sala, espectador_id=None):
 
 # ---------- fluxo da partida ----------
 
+def jogadores_da_mesa(sala):
+    return [j for j in sala.jogadores if not j.aguardando]
+
+
 def completar_robos(sala):
-    while len(sala.jogadores) < MAX_JOGADORES:
+    # Quem esta aguardando tem prioridade: nao entra robo no lugar dele.
+    while len(jogadores_da_mesa(sala)) < MAX_JOGADORES and not any(
+        j.aguardando for j in sala.jogadores
+    ):
         nome = NOMES_ROBOS[len([j for j in sala.jogadores if j.eh_robo]) % len(NOMES_ROBOS)]
         sala.jogadores.append(Jogador(id=uuid.uuid4().hex[:12], nome=nome, eh_robo=True))
+
+
+def preparar_proxima_rodada(sala):
+    """Robo reservado sai e quem aguardava senta no lugar dele.
+
+    A pessoa entra com as fichas iniciais proprias: nao herda fichas,
+    cartas nem pontos do robo.
+    """
+    sala.jogadores = [
+        j for j in sala.jogadores if not (j.eh_robo and j.sai_na_proxima)
+    ]
+    lugares = MAX_JOGADORES - len(jogadores_da_mesa(sala))
+    for jogador in sala.jogadores:
+        if jogador.aguardando and lugares > 0:
+            jogador.substitui_id = None
+            jogador.aguardando = False
+            jogador.estado = "esperando"
+            lugares -= 1
 
 
 def recarregar_se_zerado(jogador):
@@ -209,7 +240,14 @@ def robos_apostam(sala):
 
 
 def abrir_apostas(sala, mensagem):
+    preparar_proxima_rodada(sala)
     for jogador in sala.jogadores:
+        if jogador.aguardando:
+            jogador.aposta = 0
+            jogador.premio = 0
+            jogador.mao = []
+            jogador.estado = "aguardando"
+            continue
         recarregar_se_zerado(jogador)
         jogador.aposta = 0
         jogador.premio = 0
@@ -224,9 +262,9 @@ def abrir_apostas(sala, mensagem):
 def distribuir(sala):
     sala.baralho = novo_baralho()
     for _ in range(2):
-        for jogador in sala.jogadores:
+        for jogador in jogadores_da_mesa(sala):
             jogador.mao.append(comprar(sala))
-    for jogador in sala.jogadores:
+    for jogador in jogadores_da_mesa(sala):
         # 21 de cara ja para, mas os outros ainda jogam: podem empatar em 21.
         jogador.estado = "parou" if pontos(jogador.mao) == 21 else "jogando"
     sala.fase = "jogando"
@@ -267,11 +305,20 @@ def definir_vez(sala):
         return
 
 
+def avisar_quem_aguarda(sala):
+    nomes = [j.nome for j in sala.jogadores if j.aguardando]
+    if nomes:
+        sala.mensagem += (
+            f" {' e '.join(nomes)} entra na proxima rodada "
+            "no lugar de um robo."
+        )
+
+
 def liquidar(sala):
     """Pote unico: maior ponto ate 21 leva; empate no maior divide."""
     pote = pote_da_sala(sala)
     vivos = []
-    for jogador in sala.jogadores:
+    for jogador in jogadores_da_mesa(sala):
         total = pontos(jogador.mao)
         if total > 21:
             jogador.estado = "estourou"
@@ -281,10 +328,11 @@ def liquidar(sala):
     sala.vez_id = None
     if not vivos:
         # Todo mundo estourou: ninguem leva, devolve a aposta de cada um.
-        for jogador in sala.jogadores:
+        for jogador in jogadores_da_mesa(sala):
             jogador.fichas += jogador.aposta
             jogador.premio = jogador.aposta
         sala.mensagem = "Todo mundo estourou! Ninguem levou o pote e as apostas foram devolvidas."
+        avisar_quem_aguarda(sala)
         return
     maior = max(total for total, _ in vivos)
     vencedores = [j for total, j in vivos if total == maior]
@@ -305,9 +353,14 @@ def liquidar(sala):
             f"Empate em {maior}! {nomes} dividiram o pote de {pote} fichas "
             f"({parte} para cada um)."
         )
+    avisar_quem_aguarda(sala)
 
 
 def aplicar_acao(sala, jogador, acao, valor):
+    if jogador.aguardando and acao != "nova_rodada":
+        raise HTTPException(
+            409, "Voce esta assistindo esta rodada e entra na proxima, no lugar de um robo."
+        )
     if acao == "completar_robos":
         if sala.fase not in ("espera", "apostas"):
             raise HTTPException(409, "So da para completar com robos antes da rodada.")
@@ -334,7 +387,7 @@ def aplicar_acao(sala, jogador, acao, valor):
             f"{jogador.nome} entrou com {jogador.aposta} fichas. "
             f"Pote em {pote_da_sala(sala)} fichas."
         )
-        if all(j.aposta > 0 for j in sala.jogadores):
+        if all(j.aposta > 0 for j in jogadores_da_mesa(sala)):
             distribuir(sala)
     elif acao == "dobrar":
         raise HTTPException(409, "Nesta regra nao tem dobrar: todos entram igual no pote.")
@@ -383,13 +436,77 @@ def criar_sala(entrada: EntradaNome):
 def entrar_sala(codigo: str, entrada: EntradaNome):
     with trava:
         sala = buscar_sala(codigo)
-        if len(sala.jogadores) >= MAX_JOGADORES:
-            raise HTTPException(409, "Sala cheia (maximo de 4 jogadores).")
-        if sala.fase not in ("espera", "fim"):
-            raise HTTPException(409, "A partida ja comecou. Espere a proxima rodada.")
         jogador = Jogador(id=uuid.uuid4().hex[:12], nome=limpar_nome(entrada.nome))
-        sala.jogadores.append(jogador)
-        sala.mensagem = f"{jogador.nome} entrou na sala."
+        mesa = jogadores_da_mesa(sala)
+
+        if sala.fase == "jogando":
+            # Rodada em andamento: assiste sem ver cartas alheias e senta
+            # na proxima. Se a mesa esta completa, reserva o lugar de um robo
+            # (ele termina esta rodada, para nao mexer no pote nem nas cartas).
+            if len(mesa) >= MAX_JOGADORES:
+                robo = next(
+                    (j for j in mesa if j.eh_robo and not j.sai_na_proxima), None
+                )
+                if robo is None:
+                    raise HTTPException(
+                        409, "Sala cheia de pessoas (maximo de 4 jogadores)."
+                    )
+                robo.sai_na_proxima = True
+                jogador.substitui_id = robo.id
+                jogador.aguardando = True
+                jogador.estado = "aguardando"
+                sala.jogadores.append(jogador)
+                sala.mensagem = (
+                    f"{jogador.nome} entrou assistindo e joga na proxima rodada "
+                    f"no lugar de {robo.nome}, com as fichas iniciais dela."
+                )
+            else:
+                jogador.aguardando = True
+                jogador.estado = "aguardando"
+                sala.jogadores.append(jogador)
+                sala.mensagem = (
+                    f"{jogador.nome} entrou assistindo e joga na proxima rodada."
+                )
+            return {
+                "codigo": sala.codigo,
+                "jogador_id": jogador.id,
+                "estado": serializar(sala, jogador.id),
+            }
+
+        # Rodada nao comecou (espera/apostas/fim): entra na hora. Mesa
+        # completa com robo? A pessoa tira um robo e fica no lugar dele.
+        if len(mesa) >= MAX_JOGADORES:
+            indice = next(
+                (i for i, j in enumerate(sala.jogadores) if j.eh_robo), None
+            )
+            if indice is None:
+                raise HTTPException(
+                    409, "Sala cheia de pessoas (maximo de 4 jogadores)."
+                )
+            robo = sala.jogadores[indice]
+            # Fichas iniciais proprias; nada do robo (fichas/cartas/pontos) vem junto.
+            sala.jogadores[indice] = jogador
+            if sala.fase == "apostas" and sala.aposta_rodada > 0:
+                sala.mensagem = (
+                    f"{jogador.nome} entrou no lugar de {robo.nome} com "
+                    f"{jogador.fichas} fichas iniciais. "
+                    f"Para jogar esta rodada, entre no pote com "
+                    f"{sala.aposta_rodada} fichas."
+                )
+            else:
+                sala.mensagem = (
+                    f"{jogador.nome} entrou no lugar de {robo.nome} com "
+                    f"{jogador.fichas} fichas iniciais."
+                )
+        else:
+            sala.jogadores.append(jogador)
+            if sala.fase == "apostas" and sala.aposta_rodada > 0:
+                sala.mensagem = (
+                    f"{jogador.nome} entrou na sala. Para jogar esta rodada, "
+                    f"entre no pote com {sala.aposta_rodada} fichas."
+                )
+            else:
+                sala.mensagem = f"{jogador.nome} entrou na sala."
         return {"codigo": sala.codigo, "jogador_id": jogador.id, "estado": serializar(sala, jogador.id)}
 
 
