@@ -131,26 +131,42 @@ def pote_da_sala(sala):
     return sum(j.aposta for j in sala.jogadores)
 
 
-def serializar(sala):
+def serializar(sala, espectador_id=None):
+    # Cartas dos outros ficam escondidas durante a rodada: o servidor so
+    # manda versos e a quantidade, sem valor/naipe/pontos. Revela tudo
+    # apenas no fim (showdown). Cada um ve as proprias cartas sempre.
+    revelar_tudo = sala.fase == "fim"
+    jogadores = []
+    for j in sala.jogadores:
+        pode_ver = revelar_tudo or (espectador_id is not None and j.id == espectador_id)
+        if pode_ver:
+            mao = [{"valor": c.valor, "naipe": c.naipe} for c in j.mao]
+            pontos_jogador = pontos(j.mao)
+            estado = j.estado
+        else:
+            mao = [{"valor": "?", "naipe": ""} for _ in j.mao]
+            pontos_jogador = None
+            # "estourou" entregaria que passou de 21; vira so "parou".
+            estado = "parou" if j.estado == "estourou" else j.estado
+        jogadores.append({
+            "id": j.id,
+            "nome": j.nome,
+            "eh_robo": j.eh_robo,
+            "fichas": j.fichas,
+            "aposta": j.aposta,
+            "premio": j.premio,
+            "mao": mao,
+            "qtd_cartas": len(j.mao),
+            "cartas_ocultas": not pode_ver and len(j.mao) > 0,
+            "pontos": pontos_jogador,
+            "estado": estado,
+        })
     return {
         "codigo": sala.codigo,
         "fase": sala.fase,
         "pote": pote_da_sala(sala),
         "aposta_rodada": sala.aposta_rodada,
-        "jogadores": [
-            {
-                "id": j.id,
-                "nome": j.nome,
-                "eh_robo": j.eh_robo,
-                "fichas": j.fichas,
-                "aposta": j.aposta,
-                "premio": j.premio,
-                "mao": [{"valor": c.valor, "naipe": c.naipe} for c in j.mao],
-                "pontos": pontos(j.mao),
-                "estado": j.estado,
-            }
-            for j in sala.jogadores
-        ],
+        "jogadores": jogadores,
         # Compatibilidade com cliente antigo: nao existe mais banca.
         "banca": {"mao": [], "pontos": 0},
         "vez_id": sala.vez_id,
@@ -360,7 +376,7 @@ def criar_sala(entrada: EntradaNome):
         jogador = Jogador(id=uuid.uuid4().hex[:12], nome=limpar_nome(entrada.nome))
         sala = Sala(codigo=codigo, jogadores=[jogador])
         salas[codigo] = sala
-        return {"codigo": codigo, "jogador_id": jogador.id, "estado": serializar(sala)}
+        return {"codigo": codigo, "jogador_id": jogador.id, "estado": serializar(sala, jogador.id)}
 
 
 @app.post("/salas/{codigo}/entrar")
@@ -374,7 +390,7 @@ def entrar_sala(codigo: str, entrada: EntradaNome):
         jogador = Jogador(id=uuid.uuid4().hex[:12], nome=limpar_nome(entrada.nome))
         sala.jogadores.append(jogador)
         sala.mensagem = f"{jogador.nome} entrou na sala."
-        return {"codigo": sala.codigo, "jogador_id": jogador.id, "estado": serializar(sala)}
+        return {"codigo": sala.codigo, "jogador_id": jogador.id, "estado": serializar(sala, jogador.id)}
 
 
 @app.get("/salas/{codigo}/estado")
@@ -383,7 +399,7 @@ def estado_sala(codigo: str, jogador_id: str = ""):
         sala = buscar_sala(codigo)
         if jogador_id:
             buscar_jogador(sala, jogador_id)
-        return serializar(sala)
+        return serializar(sala, jogador_id or None)
 
 
 @app.post("/salas/{codigo}/acao")
@@ -392,7 +408,7 @@ def acao_sala(codigo: str, entrada: EntradaAcao):
         sala = buscar_sala(codigo)
         jogador = buscar_jogador(sala, entrada.jogador_id)
         aplicar_acao(sala, jogador, entrada.acao, entrada.valor)
-        return serializar(sala)
+        return serializar(sala, jogador.id)
 
 
 if __name__ == "__main__":
