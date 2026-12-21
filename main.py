@@ -1,4 +1,6 @@
-# Servidor do jogo Vinte e Um (blackjack) - FastAPI
+# Servidor do jogo Vinte e Um de mesa - FastAPI
+# Regra: todos entram com a MESMA aposta num pote unico; maior ponto
+# ate 21 leva o pote, empate no maior divide, estourou perde. Sem banca.
 # Fichas sao ficticias, sem dinheiro real. Salas ficam em memoria.
 import os
 import random
@@ -35,16 +37,17 @@ class Jogador:
     fichas: int = FICHAS_INICIAIS
     aposta: int = 0
     mao: list = field(default_factory=list)
-    estado: str = "esperando"  # esperando|apostou|jogando|parou|estourou|blackjack|ganhou|perdeu|empatou
+    estado: str = "esperando"  # esperando|apostou|jogando|parou|estourou|ganhou|dividiu|perdeu
+    premio: int = 0  # fichas recebidas do pote no fim da rodada
 
 
 @dataclass
 class Sala:
     codigo: str
     jogadores: list = field(default_factory=list)
-    banca_mao: list = field(default_factory=list)
     baralho: list = field(default_factory=list)
-    fase: str = "espera"  # espera|apostas|jogando|banca|fim
+    aposta_rodada: int = 0  # valor igual que todos colocam no pote
+    fase: str = "espera"  # espera|apostas|jogando|fim
     vez_id: str = None
     mensagem: str = "Sala criada. Compartilhe o codigo ou inicie a partida."
 
@@ -124,21 +127,16 @@ def buscar_jogador(sala, jogador_id):
     raise HTTPException(403, "Jogador nao esta nesta sala.")
 
 
+def pote_da_sala(sala):
+    return sum(j.aposta for j in sala.jogadores)
+
+
 def serializar(sala):
-    revelar = sala.fase == "fim"
-    if revelar or len(sala.banca_mao) < 2:
-        banca_mao = [{"valor": c.valor, "naipe": c.naipe} for c in sala.banca_mao]
-        banca_pontos = pontos(sala.banca_mao)
-    else:
-        primeira = sala.banca_mao[0]
-        banca_mao = [
-            {"valor": primeira.valor, "naipe": primeira.naipe},
-            {"valor": "?", "naipe": "?"},
-        ]
-        banca_pontos = pontos([primeira])  # so a carta visivel
     return {
         "codigo": sala.codigo,
         "fase": sala.fase,
+        "pote": pote_da_sala(sala),
+        "aposta_rodada": sala.aposta_rodada,
         "jogadores": [
             {
                 "id": j.id,
@@ -146,13 +144,15 @@ def serializar(sala):
                 "eh_robo": j.eh_robo,
                 "fichas": j.fichas,
                 "aposta": j.aposta,
+                "premio": j.premio,
                 "mao": [{"valor": c.valor, "naipe": c.naipe} for c in j.mao],
                 "pontos": pontos(j.mao),
                 "estado": j.estado,
             }
             for j in sala.jogadores
         ],
-        "banca": {"mao": banca_mao, "pontos": banca_pontos},
+        # Compatibilidade com cliente antigo: nao existe mais banca.
+        "banca": {"mao": [], "pontos": 0},
         "vez_id": sala.vez_id,
         "mensagem": sala.mensagem,
     }
@@ -172,30 +172,36 @@ def recarregar_se_zerado(jogador):
 
 
 def apostar(jogador, valor):
-    recarregar_se_zerado(jogador)
+    # Todos entram com o mesmo valor. Fichas sao ficticias: se nao tiver
+    # o bastante para acompanhar a mesa, completa para nao ficar de fora.
     valor = APOSTA_PADRAO if not valor else int(valor)
-    valor = max(min(APOSTA_MINIMA, jogador.fichas), min(valor, jogador.fichas))
+    valor = max(APOSTA_MINIMA, valor)
+    if jogador.fichas < valor:
+        jogador.fichas = valor
     jogador.aposta = valor
     jogador.fichas -= valor
     jogador.estado = "apostou"
 
 
 def robos_apostam(sala):
+    # Robo entra com o mesmo valor que a mesa definiu para a rodada.
+    if sala.aposta_rodada <= 0:
+        return
     for jogador in sala.jogadores:
         if jogador.eh_robo and jogador.aposta == 0:
-            apostar(jogador, random.choice([25, 50, 50, 50, 100]))
+            apostar(jogador, sala.aposta_rodada)
 
 
 def abrir_apostas(sala, mensagem):
     for jogador in sala.jogadores:
         recarregar_se_zerado(jogador)
         jogador.aposta = 0
+        jogador.premio = 0
         jogador.mao = []
         jogador.estado = "esperando"
-    sala.banca_mao = []
+    sala.aposta_rodada = 0
     sala.vez_id = None
     sala.fase = "apostas"
-    robos_apostam(sala)
     sala.mensagem = mensagem
 
 
@@ -204,15 +210,12 @@ def distribuir(sala):
     for _ in range(2):
         for jogador in sala.jogadores:
             jogador.mao.append(comprar(sala))
-        sala.banca_mao.append(comprar(sala))
     for jogador in sala.jogadores:
-        jogador.estado = "blackjack" if eh_blackjack(jogador.mao) else "jogando"
+        # 21 de cara ja para, mas os outros ainda jogam: podem empatar em 21.
+        jogador.estado = "parou" if pontos(jogador.mao) == 21 else "jogando"
     sala.fase = "jogando"
-    sala.mensagem = "Cartas na mesa. Boa sorte!"
-    if eh_blackjack(sala.banca_mao):
-        liquidar(sala)  # banca com blackjack: revela e acerta na hora
-    else:
-        definir_vez(sala)
+    sala.mensagem = f"Cartas na mesa. Pote de {pote_da_sala(sala)} fichas: maior ponto leva!"
+    definir_vez(sala)
 
 
 def pedir_carta(sala, jogador):
@@ -224,21 +227,10 @@ def pedir_carta(sala, jogador):
         jogador.estado = "parou"
 
 
-def dobrar(sala, jogador):
-    jogador.fichas -= jogador.aposta
-    jogador.aposta *= 2
-    pedir_carta(sala, jogador)
-    if jogador.estado == "jogando":
-        jogador.estado = "parou"
-
-
 def jogar_robo(sala, jogador):
-    # Estrategia simples: dobra com 10/11, compra ate 16, para com 17 ou mais.
+    # Estrategia simples: compra ate 16, para com 17 ou mais.
     while jogador.estado == "jogando":
-        total = pontos(jogador.mao)
-        if len(jogador.mao) == 2 and total in (10, 11) and jogador.fichas >= jogador.aposta:
-            dobrar(sala, jogador)
-        elif total < 17:
+        if pontos(jogador.mao) < 17:
             pedir_carta(sala, jogador)
         else:
             jogador.estado = "parou"
@@ -248,7 +240,7 @@ def definir_vez(sala):
     while True:
         atual = next((j for j in sala.jogadores if j.estado == "jogando"), None)
         if atual is None:
-            jogar_banca(sala)
+            liquidar(sala)
             return
         if atual.eh_robo:
             sala.vez_id = atual.id
@@ -259,50 +251,44 @@ def definir_vez(sala):
         return
 
 
-def jogar_banca(sala):
-    sala.fase = "banca"
-    sala.vez_id = None
-    vivos = [j for j in sala.jogadores if j.estado in ("parou", "blackjack")]
-    so_blackjack = vivos and all(j.estado == "blackjack" for j in vivos)
-    if vivos and not so_blackjack:
-        while pontos(sala.banca_mao) < 17:  # banca compra ate 17 e para
-            sala.banca_mao.append(comprar(sala))
-    liquidar(sala)
-
-
 def liquidar(sala):
-    banca_pontos = pontos(sala.banca_mao)
-    banca_blackjack = eh_blackjack(sala.banca_mao)
-    banca_estourou = banca_pontos > 21
-    partes = []
+    """Pote unico: maior ponto ate 21 leva; empate no maior divide."""
+    pote = pote_da_sala(sala)
+    vivos = []
     for jogador in sala.jogadores:
         total = pontos(jogador.mao)
-        if jogador.estado == "estourou" or total > 21:
+        if total > 21:
             jogador.estado = "estourou"
-            partes.append(f"{jogador.nome} estourou")
-        elif eh_blackjack(jogador.mao):
-            if banca_blackjack:
-                jogador.estado = "empatou"
-                jogador.fichas += jogador.aposta
-                partes.append(f"{jogador.nome} empatou (blackjack dos dois)")
-            else:
-                jogador.estado = "blackjack"
-                jogador.fichas += jogador.aposta + (jogador.aposta * 3) // 2  # paga 3:2
-                partes.append(f"{jogador.nome} fez BLACKJACK")
-        elif banca_blackjack or (not banca_estourou and total < banca_pontos):
-            jogador.estado = "perdeu"
-            partes.append(f"{jogador.nome} perdeu")
-        elif banca_estourou or total > banca_pontos:
-            jogador.estado = "ganhou"
-            jogador.fichas += jogador.aposta * 2
-            partes.append(f"{jogador.nome} ganhou")
         else:
-            jogador.estado = "empatou"
-            jogador.fichas += jogador.aposta  # empate devolve a aposta
-            partes.append(f"{jogador.nome} empatou")
+            vivos.append((total, jogador))
     sala.fase = "fim"
     sala.vez_id = None
-    sala.mensagem = f"Banca fez {banca_pontos}. " + "; ".join(partes) + "."
+    if not vivos:
+        # Todo mundo estourou: ninguem leva, devolve a aposta de cada um.
+        for jogador in sala.jogadores:
+            jogador.fichas += jogador.aposta
+            jogador.premio = jogador.aposta
+        sala.mensagem = "Todo mundo estourou! Ninguem levou o pote e as apostas foram devolvidas."
+        return
+    maior = max(total for total, _ in vivos)
+    vencedores = [j for total, j in vivos if total == maior]
+    parte, resto = divmod(pote, len(vencedores))
+    for indice, jogador in enumerate(vencedores):
+        # Resto indivisivel vai de 1 em 1 para os primeiros, sem sumir ficha.
+        jogador.premio = parte + (1 if indice < resto else 0)
+        jogador.fichas += jogador.premio
+        jogador.estado = "ganhou" if len(vencedores) == 1 else "dividiu"
+    for total, jogador in vivos:
+        if jogador not in vencedores:
+            jogador.estado = "perdeu"
+    nomes = " e ".join(j.nome for j in vencedores)
+    if len(vencedores) == 1:
+        sala.mensagem = f"{nomes} fez {maior} e levou o pote de {pote} fichas!"
+    else:
+        sala.mensagem = (
+            f"Empate em {maior}! {nomes} dividiram o pote de {pote} fichas "
+            f"({parte} para cada um)."
+        )
 
 
 def aplicar_acao(sala, jogador, acao, valor):
@@ -317,34 +303,37 @@ def aplicar_acao(sala, jogador, acao, valor):
         if sala.fase != "espera":
             raise HTTPException(409, "A partida ja comecou.")
         completar_robos(sala)
-        abrir_apostas(sala, "Faca sua aposta para comecar a rodada.")
+        abrir_apostas(sala, "Quanto vale a rodada? Todos entram com o mesmo valor no pote.")
     elif acao == "apostar":
         if sala.fase != "apostas":
             raise HTTPException(409, "Agora nao e hora de apostar.")
         if jogador.aposta > 0:
-            raise HTTPException(409, "Voce ja apostou nesta rodada.")
-        apostar(jogador, valor)
-        sala.mensagem = f"{jogador.nome} apostou {jogador.aposta} fichas."
+            raise HTTPException(409, "Voce ja entrou no pote nesta rodada.")
+        if sala.aposta_rodada <= 0:
+            # Primeiro a apostar define o valor igual para toda a mesa.
+            sala.aposta_rodada = max(APOSTA_MINIMA, int(valor or APOSTA_PADRAO))
+        apostar(jogador, sala.aposta_rodada)
+        robos_apostam(sala)
+        sala.mensagem = (
+            f"{jogador.nome} entrou com {jogador.aposta} fichas. "
+            f"Pote em {pote_da_sala(sala)} fichas."
+        )
         if all(j.aposta > 0 for j in sala.jogadores):
             distribuir(sala)
-    elif acao in ("pedir", "parar", "dobrar"):
+    elif acao == "dobrar":
+        raise HTTPException(409, "Nesta regra nao tem dobrar: todos entram igual no pote.")
+    elif acao in ("pedir", "parar"):
         if sala.fase != "jogando" or sala.vez_id != jogador.id or jogador.estado != "jogando":
             raise HTTPException(409, "Nao e a sua vez.")
         if acao == "pedir":
             pedir_carta(sala, jogador)
-        elif acao == "parar":
-            jogador.estado = "parou"
         else:
-            if len(jogador.mao) != 2:
-                raise HTTPException(409, "So da para dobrar com as 2 primeiras cartas.")
-            if jogador.fichas < jogador.aposta:
-                raise HTTPException(409, "Fichas insuficientes para dobrar.")
-            dobrar(sala, jogador)
+            jogador.estado = "parou"
         definir_vez(sala)
     elif acao == "nova_rodada":
         if sala.fase != "fim":
             raise HTTPException(409, "A rodada ainda nao terminou.")
-        abrir_apostas(sala, "Nova rodada: faca sua aposta.")
+        abrir_apostas(sala, "Nova rodada: quanto vale? Todos entram igual no pote.")
     else:
         raise HTTPException(400, f"Acao desconhecida: {acao}")
 

@@ -1,6 +1,6 @@
 # Vinte e Um - servidor (FastAPI)
 
-Servidor do jogo de cartas Vinte e Um (blackjack) para os clientes Flet (PC)
+Servidor do jogo de cartas Vinte e Um (pote unico) para os clientes Flet (PC)
 e Kotlin (celular). Fichas ficticias, sem dinheiro real. As salas ficam em
 memoria: se o servidor reiniciar, as salas somem (normal no plano gratis).
 
@@ -22,7 +22,8 @@ Para mudar a porta: variavel de ambiente `PORT`.
 .venv\Scripts\python test_jogo.py
 ```
 
-Testa a logica (pontos, blackjack 3:2, dobrar, empate, banca estourando)
+Testa a logica (maior ponto leva o pote, empate em 21/18 divide,
+todo mundo estourou devolve, apostas iguais)
 e o fluxo HTTP completo (criar sala, iniciar, apostar, parar, fim, nova rodada).
 
 ## Publicar no Render (gratis, sem cartao)
@@ -42,45 +43,46 @@ e o fluxo HTTP completo (criar sala, iniciar, apostar, parar, fim, nova rodada).
 | `GET /salas/{codigo}/estado?jogador_id=...` | - | `estado` |
 | `POST /salas/{codigo}/acao` | `{"jogador_id", "acao", "valor"}` | `estado` |
 
-Acoes: `iniciar`, `apostar` (usa `valor`; padrao 50), `pedir`, `parar`,
-`dobrar`, `nova_rodada`, `completar_robos`.
+Acoes: `iniciar`, `apostar` (usa `valor`; o primeiro a apostar define a
+entrada igual da rodada), `pedir`, `parar`, `nova_rodada`, `completar_robos`.
 
 Estado:
 
 ```json
 {
   "codigo": "AB3D",
-  "fase": "espera | apostas | jogando | banca | fim",
+  "fase": "espera | apostas | jogando | fim",
+  "pote": 200,
+  "aposta_rodada": 50,
   "jogadores": [
     {"id": "...", "nome": "Lazaro", "eh_robo": false, "fichas": 950,
-     "aposta": 50, "mao": [{"valor": "A", "naipe": "copas"}],
+     "aposta": 50, "premio": 0, "mao": [{"valor": "A", "naipe": "copas"}],
      "pontos": 11, "estado": "jogando"}
   ],
-  "banca": {"mao": [{"valor": "K", "naipe": "paus"}, {"valor": "?", "naipe": "?"}], "pontos": 10},
   "vez_id": "...",
   "mensagem": "Vez de Lazaro."
 }
 ```
 
 - Carta: `valor` em `A,2..10,J,Q,K`; `naipe` em `copas/ouros/paus/espadas`.
-- A segunda carta da banca vem oculta (`?`) ate a fase `fim`; enquanto oculta,
-  `banca.pontos` e so o valor da carta visivel.
+- `pote` e a soma das apostas iguais de todos; `aposta_rodada` e a entrada
+  que cada um coloca. `premio` e quanto o jogador recebeu do pote no fim.
 - `jogadores[].estado`: `esperando`, `apostou`, `jogando`, `parou`,
-  `estourou`, `blackjack`, `ganhou`, `perdeu`, `empatou`.
-- `fichas` e o saldo fora da aposta: apostar desconta, ganhar devolve a
-  aposta + o lucro, empatar devolve a aposta.
+  `estourou`, `ganhou`, `dividiu`, `perdeu`.
 - Erros: `404` sala nao encontrada, `403` jogador fora da sala,
   `409` acao fora de hora (ex.: nao e sua vez, sala cheia), com `detail` em texto.
 
-## Regras
+## Regras (vinte e um de mesa, sem banca)
 
 - Ate 4 jogadores por sala; robos completam a mesa (`completar_robos` ou ao
   `iniciar`). Para jogar com gente, a pessoa entra pelo codigo **antes** de iniciar.
-- 1000 fichas iniciais; aposta padrao 50 (minima 10, no maximo o saldo).
-- `pedir`, `parar` e `dobrar` (dobrar so com as 2 primeiras cartas: dobra a
-  aposta, compra 1 carta e para).
-- Blackjack paga 3:2; vitoria comum paga 1:1; empate devolve a aposta;
-  estourou, perdeu.
-- Banca compra ate 17 e para (para tambem no 17 com As).
-- Robos apostam e jogam sozinhos: dobram com 10/11, compram ate 16, param com 17+.
-- `nova_rodada` volta para as apostas; quem zerou as fichas recarrega 1000.
+- 1000 fichas iniciais (ficticias). Todos entram com a **mesma aposta** num
+  pote unico: quem aposta primeiro define o valor da rodada e os outros
+  acompanham (robo acompanha sozinho). Quem nao tem fichas suficientes
+  completa para nao ficar de fora.
+- Na sua vez: `pedir` carta ou `parar`. Passou de 21, estourou e perdeu.
+- No fim, o **maior ponto ate 21 leva o pote inteiro**. Empate no maior
+  (21 a 21, 18 a 18...) **divide o pote** entre os empatados.
+- Se todo mundo estourar, ninguem leva e as apostas sao devolvidas.
+- Robos jogam sozinhos: compram ate 16, param com 17+.
+- `nova_rodada` volta para as apostas.
