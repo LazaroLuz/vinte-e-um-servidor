@@ -37,7 +37,7 @@ class Jogador:
     fichas: int = FICHAS_INICIAIS
     aposta: int = 0
     mao: list = field(default_factory=list)
-    estado: str = "esperando"  # esperando|aguardando|apostou|jogando|parou|estourou|ganhou|dividiu|perdeu
+    estado: str = "esperando"  # esperando|aguardando|apostou|jogando|parou|estourou|ganhou|dividiu|perdeu|sem_fichas
     premio: int = 0  # fichas recebidas do pote no fim da rodada
     aguardando: bool = False  # entrou durante a rodada: joga so na proxima
     sai_na_proxima: bool = False  # robo com lugar reservado para quem aguarda
@@ -166,6 +166,14 @@ def serializar(sala, espectador_id=None):
             "aguardando": j.aguardando,
             "entra_na_proxima": j.aguardando,
             "sai_na_proxima": j.sai_na_proxima,
+            # Sem fichas suficientes: fora da rodada, assiste sem cartas.
+            "sem_fichas": j.estado == "sem_fichas",
+            "fora_da_rodada": j.estado == "sem_fichas",
+            "pode_recarregar": (
+                not j.eh_robo and j.aposta == 0
+                and sala.fase in ("espera", "apostas", "fim")
+                and j.fichas < max(sala.aposta_rodada, APOSTA_MINIMA)
+            ),
         })
     return {
         "codigo": sala.codigo,
@@ -213,30 +221,58 @@ def preparar_proxima_rodada(sala):
             lugares -= 1
 
 
-def recarregar_se_zerado(jogador):
-    if jogador.fichas <= 0:
-        jogador.fichas = FICHAS_INICIAIS
-
-
 def apostar(jogador, valor):
-    # Todos entram com o mesmo valor. Fichas sao ficticias: se nao tiver
-    # o bastante para acompanhar a mesa, completa para nao ficar de fora.
+    # Todos entram com o mesmo valor. Quem nao tem fichas suficientes NAO
+    # joga a rodada (nada de completar saldo escondido): fica de fora
+    # assistindo, sem cartas e sem entrar no pote.
     valor = APOSTA_PADRAO if not valor else int(valor)
     valor = max(APOSTA_MINIMA, valor)
     if jogador.fichas < valor:
-        jogador.fichas = valor
+        jogador.aposta = 0
+        jogador.estado = "sem_fichas"
+        return False
     jogador.aposta = valor
     jogador.fichas -= valor
     jogador.estado = "apostou"
+    return True
+
+
+def marcar_sem_fichas(sala):
+    """Com a entrada definida, quem nao alcanca o valor fica fora da rodada."""
+    if sala.aposta_rodada <= 0:
+        return []
+    fora = []
+    for jogador in jogadores_da_mesa(sala):
+        if jogador.aposta == 0 and jogador.fichas < sala.aposta_rodada:
+            if jogador.estado != "sem_fichas":
+                fora.append(jogador.nome)
+            jogador.estado = "sem_fichas"
+    return fora
 
 
 def robos_apostam(sala):
-    # Robo entra com o mesmo valor que a mesa definiu para a rodada.
+    # Robo entra com o mesmo valor que a mesa definiu, se tiver fichas.
     if sala.aposta_rodada <= 0:
         return
     for jogador in sala.jogadores:
-        if jogador.eh_robo and jogador.aposta == 0:
+        if jogador.eh_robo and jogador.aposta == 0 and not jogador.aguardando:
             apostar(jogador, sala.aposta_rodada)
+
+
+def talvez_distribuir(sala):
+    """Distribui quando todos que PODEM jogar ja entraram no pote.
+
+    Quem esta sem fichas nao trava a rodada nem recebe cartas.
+    """
+    if sala.fase != "apostas" or sala.aposta_rodada <= 0:
+        return False
+    mesa = jogadores_da_mesa(sala)
+    apostadores = [j for j in mesa if j.aposta > 0]
+    pendentes = [j for j in mesa if j.aposta == 0 and j.estado != "sem_fichas"]
+    if apostadores and not pendentes:
+        distribuir(sala)
+        return True
+    return False
 
 
 def abrir_apostas(sala, mensagem):
@@ -248,11 +284,18 @@ def abrir_apostas(sala, mensagem):
             jogador.mao = []
             jogador.estado = "aguardando"
             continue
-        recarregar_se_zerado(jogador)
         jogador.aposta = 0
         jogador.premio = 0
         jogador.mao = []
-        jogador.estado = "esperando"
+        if jogador.eh_robo and jogador.fichas < APOSTA_MINIMA:
+            # Robo recarrega sozinho entre rodadas (equivalente ao botao
+            # Recarregar da pessoa); com saldo parcial, joga se alcancar.
+            jogador.fichas = FICHAS_INICIAIS
+        # Pessoa zerada/sem saldo minimo nao recarrega escondido: fica
+        # marcada sem fichas ate usar Recarregar entre rodadas.
+        jogador.estado = (
+            "sem_fichas" if jogador.fichas < APOSTA_MINIMA else "esperando"
+        )
     sala.aposta_rodada = 0
     sala.vez_id = None
     sala.fase = "apostas"
@@ -261,10 +304,16 @@ def abrir_apostas(sala, mensagem):
 
 def distribuir(sala):
     sala.baralho = novo_baralho()
-    for _ in range(2):
-        for jogador in jogadores_da_mesa(sala):
-            jogador.mao.append(comprar(sala))
+    # So quem entrou no pote recebe cartas; sem fichas assiste de fora.
+    jogadores = [j for j in jogadores_da_mesa(sala) if j.aposta > 0]
     for jogador in jogadores_da_mesa(sala):
+        if jogador.aposta == 0:
+            jogador.mao = []
+            jogador.estado = "sem_fichas"
+    for _ in range(2):
+        for jogador in jogadores:
+            jogador.mao.append(comprar(sala))
+    for jogador in jogadores:
         # 21 de cara ja para, mas os outros ainda jogam: podem empatar em 21.
         jogador.estado = "parou" if pontos(jogador.mao) == 21 else "jogando"
     sala.fase = "jogando"
@@ -319,6 +368,9 @@ def liquidar(sala):
     pote = pote_da_sala(sala)
     vivos = []
     for jogador in jogadores_da_mesa(sala):
+        if jogador.aposta == 0:
+            jogador.estado = "sem_fichas"
+            continue
         total = pontos(jogador.mao)
         if total > 21:
             jogador.estado = "estourou"
@@ -329,8 +381,9 @@ def liquidar(sala):
     if not vivos:
         # Todo mundo estourou: ninguem leva, devolve a aposta de cada um.
         for jogador in jogadores_da_mesa(sala):
-            jogador.fichas += jogador.aposta
-            jogador.premio = jogador.aposta
+            if jogador.aposta > 0:
+                jogador.fichas += jogador.aposta
+                jogador.premio = jogador.aposta
         sala.mensagem = "Todo mundo estourou! Ninguem levou o pote e as apostas foram devolvidas."
         avisar_quem_aguarda(sala)
         return
@@ -357,7 +410,7 @@ def liquidar(sala):
 
 
 def aplicar_acao(sala, jogador, acao, valor):
-    if jogador.aguardando and acao != "nova_rodada":
+    if jogador.aguardando and acao not in ("nova_rodada", "recarregar"):
         raise HTTPException(
             409, "Voce esta assistindo esta rodada e entra na proxima, no lugar de um robo."
         )
@@ -367,28 +420,67 @@ def aplicar_acao(sala, jogador, acao, valor):
         completar_robos(sala)
         if sala.fase == "apostas":
             robos_apostam(sala)
+            marcar_sem_fichas(sala)
         sala.mensagem = "Mesa completa com robos."
+        talvez_distribuir(sala)
     elif acao == "iniciar":
         if sala.fase != "espera":
             raise HTTPException(409, "A partida ja comecou.")
         completar_robos(sala)
         abrir_apostas(sala, "Quanto vale a rodada? Todos entram com o mesmo valor no pote.")
+    elif acao == "recarregar":
+        # Entre rodadas, quem ficou sem fichas recarrega para o inicial.
+        if sala.fase == "jogando":
+            raise HTTPException(409, "Recarregar so entre rodadas.")
+        if jogador.aposta > 0:
+            raise HTTPException(409, "Voce ja esta no pote desta rodada.")
+        limite = max(sala.aposta_rodada, APOSTA_MINIMA)
+        if jogador.fichas >= limite:
+            raise HTTPException(
+                409, f"Voce tem {jogador.fichas} fichas, nao precisa recarregar."
+            )
+        jogador.fichas = FICHAS_INICIAIS
+        jogador.estado = "esperando"
+        sala.mensagem = (
+            f"{jogador.nome} recarregou para {FICHAS_INICIAIS} fichas."
+        )
     elif acao == "apostar":
         if sala.fase != "apostas":
             raise HTTPException(409, "Agora nao e hora de apostar.")
         if jogador.aposta > 0:
             raise HTTPException(409, "Voce ja entrou no pote nesta rodada.")
         if sala.aposta_rodada <= 0:
-            # Primeiro a apostar define o valor igual para toda a mesa.
-            sala.aposta_rodada = max(APOSTA_MINIMA, int(valor or APOSTA_PADRAO))
+            # Primeiro a apostar define o valor igual para toda a mesa,
+            # mas nao pode passar das proprias fichas.
+            valor_rodada = max(APOSTA_MINIMA, int(valor or APOSTA_PADRAO))
+            if jogador.fichas < valor_rodada:
+                jogador.estado = "sem_fichas"
+                raise HTTPException(
+                    409,
+                    f"Voce so tem {jogador.fichas} fichas: a entrada nao pode "
+                    "passar disso. Recarregue ou escolha um valor menor.",
+                )
+            sala.aposta_rodada = valor_rodada
+        if jogador.fichas < sala.aposta_rodada:
+            jogador.estado = "sem_fichas"
+            raise HTTPException(
+                409,
+                f"Voce so tem {jogador.fichas} fichas e a entrada e "
+                f"{sala.aposta_rodada}: nesta rodada voce fica de fora "
+                "assistindo. Recarregue entre rodadas para voltar.",
+            )
         apostar(jogador, sala.aposta_rodada)
         robos_apostam(sala)
+        fora = marcar_sem_fichas(sala)
         sala.mensagem = (
             f"{jogador.nome} entrou com {jogador.aposta} fichas. "
             f"Pote em {pote_da_sala(sala)} fichas."
         )
-        if all(j.aposta > 0 for j in jogadores_da_mesa(sala)):
-            distribuir(sala)
+        if fora:
+            sala.mensagem += (
+                f" Sem fichas para a entrada, fica de fora: {', '.join(fora)}."
+            )
+        talvez_distribuir(sala)
     elif acao == "dobrar":
         raise HTTPException(409, "Nesta regra nao tem dobrar: todos entram igual no pote.")
     elif acao in ("pedir", "parar"):
@@ -507,6 +599,10 @@ def entrar_sala(codigo: str, entrada: EntradaNome):
                 )
             else:
                 sala.mensagem = f"{jogador.nome} entrou na sala."
+        if sala.fase == "apostas":
+            # Quem entrou sem alcancar a entrada fica de fora, sem travar.
+            marcar_sem_fichas(sala)
+            talvez_distribuir(sala)
         return {"codigo": sala.codigo, "jogador_id": jogador.id, "estado": serializar(sala, jogador.id)}
 
 

@@ -68,7 +68,7 @@ Estado:
 - `pote` e a soma das apostas iguais de todos; `aposta_rodada` e a entrada
   que cada um coloca. `premio` e quanto o jogador recebeu do pote no fim.
 - `jogadores[].estado`: `esperando`, `apostou`, `jogando`, `parou`,
-  `estourou`, `ganhou`, `dividiu`, `perdeu`.
+  `estourou`, `ganhou`, `dividiu`, `perdeu`, `sem_fichas`, `aguardando`.
 - Erros: `404` sala nao encontrada, `403` jogador fora da sala,
   `409` acao fora de hora (ex.: nao e sua vez, sala cheia), com `detail` em texto.
 
@@ -78,8 +78,11 @@ Estado:
   `iniciar`). Para jogar com gente, a pessoa entra pelo codigo **antes** de iniciar.
 - 1000 fichas iniciais (ficticias). Todos entram com a **mesma aposta** num
   pote unico: quem aposta primeiro define o valor da rodada e os outros
-  acompanham (robo acompanha sozinho). Quem nao tem fichas suficientes
-  completa para nao ficar de fora.
+  acompanham (robo acompanha sozinho). A entrada nao pode passar das
+  fichas de quem define. Quem nao tem fichas suficientes para a entrada
+  **nao joga a rodada**: fica de fora assistindo, sem cartas e fora do
+  pote (estado `sem_fichas`), sem travar os outros. Entre rodadas,
+  `recarregar` volta o saldo para 1000 (robo zerado recarrega sozinho).
 - Na sua vez: `pedir` carta ou `parar`. Passou de 21, estourou e perdeu.
 - No fim, o **maior ponto ate 21 leva o pote inteiro**. Empate no maior
   (21 a 21, 18 a 18...) **divide o pote** entre os empatados.
